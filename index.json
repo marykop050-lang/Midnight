@@ -1,0 +1,406 @@
+require("dotenv").config();
+
+const {
+  Client,
+  GatewayIntentBits,
+  ActivityType
+} = require("discord.js");
+
+const { Player } = require("discord-player");
+const { DefaultExtractors } = require("@discord-player/extractor");
+const OpenAI = require("openai");
+
+// ==============================
+// CONFIGURATION
+// ==============================
+
+const PREFIX = ".";
+const AI_MODEL = "gpt-4.1-mini";
+const MAX_HISTORY = 12;
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent
+  ]
+});
+
+const player = new Player(client);
+
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY
+});
+
+// AI conversation memory
+const conversations = new Map();
+
+// ==============================
+// AI SYSTEM
+// ==============================
+
+async function askAI(message, prompt) {
+  const key = `${message.guild.id}-${message.author.id}`;
+
+  if (!conversations.has(key)) {
+    conversations.set(key, [
+      {
+        role: "system",
+        content:
+          "You are NUS Music AI, a friendly Discord assistant. " +
+          "Speak naturally, warmly and casually. " +
+          "You can discuss music, answer questions and be a helpful companion. " +
+          "Reply in the user's language. Keep answers concise."
+      }
+    ]);
+  }
+
+  const history = conversations.get(key);
+
+  history.push({
+    role: "user",
+    content: prompt
+  });
+
+  try {
+    const response = await openai.chat.completions.create({
+      model: AI_MODEL,
+      messages: history,
+      temperature: 0.8,
+      max_tokens: 700
+    });
+
+    const answer =
+      response.choices[0]?.message?.content ||
+      "Sorry, I couldn't generate a response.";
+
+    history.push({
+      role: "assistant",
+      content: answer
+    });
+
+    // Keep recent conversation only
+    if (history.length > MAX_HISTORY + 1) {
+      history.splice(1, history.length - MAX_HISTORY - 1);
+    }
+
+    return answer;
+
+  } catch (error) {
+    console.error("OpenAI Error:", error);
+    throw error;
+  }
+}
+
+// ==============================
+// BOT READY
+// ==============================
+
+client.once("ready", () => {
+  console.log("--------------------------------");
+  console.log(`NUS MUSIC AI ONLINE`);
+  console.log(`Bot: ${client.user.tag}`);
+  console.log(`Servers: ${client.guilds.cache.size}`);
+  console.log("--------------------------------");
+
+  client.user.setActivity("Music & AI 🎧", {
+    type: ActivityType.Listening
+  });
+});
+
+// ==============================
+// MUSIC PLAYER EVENTS
+// ==============================
+
+player.events.on("playerStart", (queue, track) => {
+  queue.metadata.channel.send(
+    `🎶 **Now Playing**\n` +
+    `**${track.title}**\n` +
+    `Requested by: ${track.requestedBy?.username || "Unknown"}`
+  ).catch(console.error);
+});
+
+player.events.on("emptyQueue", (queue) => {
+  queue.metadata.channel.send(
+    "🎵 Queue finished! No more songs."
+  ).catch(console.error);
+});
+
+player.events.on("error", (queue, error) => {
+  console.error("Player Error:", error);
+});
+
+player.events.on("playerError", (queue, error) => {
+  console.error("Track Error:", error);
+  queue.metadata.channel.send(
+    "❌ An error occurred while playing this track."
+  ).catch(console.error);
+});
+
+// ==============================
+// MESSAGE COMMANDS
+// ==============================
+
+client.on("messageCreate", async (message) => {
+  if (message.author.bot || !message.guild) return;
+
+  const content = message.content.trim();
+
+  if (!content.startsWith(PREFIX)) return;
+
+  const args = content.slice(PREFIX.length).trim().split(/\s+/);
+  const command = args.shift()?.toLowerCase();
+
+  const query = args.join(" ");
+
+  if (!command) return;
+
+  // ==========================
+  // HELP
+  // ==========================
+
+  if (command === "help") {
+    return message.reply({
+      content:
+        "**🎵 NUS MUSIC AI COMMANDS**\n\n" +
+        "**Music Commands**\n" +
+        "`.p <song>` - Play music\n" +
+        "`.pskip` - Skip song\n" +
+        "`.pstop` - Stop music\n" +
+        "`.ppause` - Pause music\n" +
+        "`.presume` - Resume music\n" +
+        "`.pqueue` - Show queue\n" +
+        "`.pnow` - Current song\n\n" +
+        "**AI Commands**\n" +
+        "`.ai <message>` - Chat with AI\n" +
+        "`.aireset` - Reset AI memory\n\n" +
+        "🎧 Powered by NUS MUSIC AI"
+    });
+  }
+
+  // ==========================
+  // AI CHAT
+  // ==========================
+
+  if (command === "ai") {
+    if (!query) {
+      return message.reply(
+        "💬 ပြောချင်တာလေး ရေးပေးပါ။ ငါနားထောင်ပေးမယ်။"
+      );
+    }
+
+    const loading = await message.reply("🤖 စဉ်းစားနေပါတယ်...");
+
+    try {
+      const answer = await askAI(message, query);
+
+      const safeAnswer = answer.slice(0, 1900);
+
+      await loading.edit(safeAnswer);
+
+    } catch (error) {
+      await loading.edit(
+        "❌ AI connection failed. Please try again later."
+      );
+    }
+
+    return;
+  }
+
+  // ==========================
+  // AI MEMORY RESET
+  // ==========================
+
+  if (command === "aireset") {
+    const key = `${message.guild.id}-${message.author.id}`;
+
+    conversations.delete(key);
+
+    return message.reply(
+      "🧠 AI conversation memory has been reset."
+    );
+  }
+
+  // ==========================
+  // PLAY MUSIC
+  // ==========================
+
+  if (command === "p" || command === "play") {
+    const voiceChannel = message.member.voice.channel;
+
+    if (!voiceChannel) {
+      return message.reply(
+        "❌ Please join a voice channel first."
+      );
+    }
+
+    if (!query) {
+      return message.reply(
+        "❌ Enter a song name or music URL.\nExample: `.p Central Cee Doja`"
+      );
+    }
+
+    const loading = await message.reply(
+      "🔎 Searching for music..."
+    );
+
+    try {
+      await player.play(voiceChannel, query, {
+        requestedBy: message.author,
+        nodeOptions: {
+          metadata: {
+            channel: message.channel
+          },
+          leaveOnEmpty: true,
+          leaveOnEmptyCooldown: 300000,
+          leaveOnEnd: false,
+          leaveOnStop: true,
+          volume: 80
+        }
+      });
+
+      await loading.edit(
+        "✅ Music request added! Check the player message."
+      );
+
+    } catch (error) {
+      console.error("Play Error:", error);
+
+      await loading.edit(
+        "❌ Couldn't play this request. Check the link or try another song."
+      );
+    }
+
+    return;
+  }
+
+  const queue = player.nodes.get(message.guild.id);
+
+  // ==========================
+  // SKIP
+  // ==========================
+
+  if (command === "pskip" || command === "skip") {
+    if (!queue || !queue.currentTrack) {
+      return message.reply("❌ Nothing is playing.");
+    }
+
+    queue.node.skip();
+
+    return message.reply("⏭️ Skipped!");
+  }
+
+  // ==========================
+  // STOP
+  // ==========================
+
+  if (command === "pstop" || command === "stop") {
+    if (!queue) {
+      return message.reply("❌ Nothing is playing.");
+    }
+
+    queue.delete();
+
+    return message.reply("⏹️ Music stopped and queue cleared.");
+  }
+
+  // ==========================
+  // PAUSE
+  // ==========================
+
+  if (command === "ppause" || command === "pause") {
+    if (!queue || !queue.currentTrack) {
+      return message.reply("❌ Nothing is playing.");
+    }
+
+    queue.node.pause();
+
+    return message.reply("⏸️ Music paused.");
+  }
+
+  // ==========================
+  // RESUME
+  // ==========================
+
+  if (command === "presume" || command === "resume") {
+    if (!queue || !queue.currentTrack) {
+      return message.reply("❌ Nothing is playing.");
+    }
+
+    queue.node.resume();
+
+    return message.reply("▶️ Music resumed.");
+  }
+
+  // ==========================
+  // QUEUE
+  // ==========================
+
+  if (command === "pqueue" || command === "queue") {
+    if (!queue || !queue.currentTrack) {
+      return message.reply("🎵 Queue is empty.");
+    }
+
+    const current = queue.currentTrack;
+
+    const tracks = queue.tracks.toArray();
+
+    const upcoming = tracks
+      .slice(0, 10)
+      .map((track, index) =>
+        `**${index + 1}.** ${track.title}`
+      )
+      .join("\n");
+
+    return message.reply(
+      `🎵 **MUSIC QUEUE**\n\n` +
+      `▶️ **Now:** ${current.title}\n\n` +
+      `**Up Next:**\n${upcoming || "No upcoming songs."}`
+    );
+  }
+
+  // ==========================
+  // NOW PLAYING
+  // ==========================
+
+  if (command === "pnow" || command === "now") {
+    if (!queue || !queue.currentTrack) {
+      return message.reply("❌ Nothing is playing.");
+    }
+
+    const track = queue.currentTrack;
+
+    return message.reply(
+      `🎧 **NOW PLAYING**\n\n` +
+      `🎵 ${track.title}\n` +
+      `👤 ${track.author}\n` +
+      `🔗 ${track.url}`
+    );
+  }
+});
+
+// ==============================
+// START BOT
+// ==============================
+
+async function startBot() {
+  if (!process.env.DISCORD_TOKEN) {
+    throw new Error("DISCORD_TOKEN is missing!");
+  }
+
+  if (!process.env.OPENAI_API_KEY) {
+    throw new Error("OPENAI_API_KEY is missing!");
+  }
+
+  await player.extractors.loadMulti(DefaultExtractors);
+
+  console.log("🎵 Music extractors loaded.");
+
+  await client.login(process.env.DISCORD_TOKEN);
+}
+
+startBot().catch((error) => {
+  console.error("BOT START ERROR:", error);
+  process.exit(1);
+});
